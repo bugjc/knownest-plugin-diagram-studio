@@ -59,12 +59,22 @@ function getDiagramCore() {
 
 // ---------- 纯函数（供单测） ----------
 
-/** 图类型注册表：generate_diagram 的 kind 参数 → 结构引导（shape/color/dashed 为 v2 可选装饰字段） */
+/** 图类型注册表：generate_diagram 的 kind 参数 → 结构引导（shape/color/dashed 为 v2 可选装饰字段；
+ *  quadrant 为 v4 坐标点语义——nodes[].x/y ∈ 0~1 归一化，edges 恒空） */
+const KIND_LABEL_KEYS = {
+  flowchart: '$t{diagram-studio.kind.flowchart}',
+  architecture: '$t{diagram-studio.kind.architecture}',
+  mindmap: '$t{diagram-studio.kind.mindmap}',
+  sequence: '$t{diagram-studio.kind.sequence}',
+  quadrant: '$t{diagram-studio.kind.quadrant}',
+}
+
 const KINDS = {
   flowchart: { label: '流程图', instruction: '业务/操作流程：节点为步骤（shape：起点/终点用 round，判定分支用 diamond，普通步骤 rect 可省略），边为流转方向，分支处加条件 label。' },
   architecture: { label: '架构图', instruction: '组件/系统架构：节点为模块（id 用英文），按层给 color（blue/green/orange/purple/cyan/gold/red/gray），边标注调用或数据方向，异步/弱依赖可用 dashed: true。' },
   mindmap: { label: '思维导图', instruction: '知识结构：以文档主题为中心的树（edges 从中心到分支），每节点 ≤12 字，按主分支给 color（blue/green/orange/purple/cyan/gold/red/gray）。' },
   sequence: { label: '协作图', instruction: '参与者协作：节点为参与者（shape: round），边为消息（label=消息名），覆盖主流程与关键分支，回应/异步消息用 dashed: true。' },
+  quadrant: { label: '四象限图', instruction: '对比定位：产出 kind=quadrant、edges=[]、axes={x:[低,高],y:[低,高]}、quadrants=[右上,左上,左下,右下] 四标签，nodes 为数据点（label=对象名，x/y ∈ 0~1 归一化坐标，两轴语义按文档内容定，如 x=开源程度 y=功能完整性）。至少 3 个数据点，坐标按文档对对象的真实判断给定。' },
 }
 
 /** 文件名净化（Windows 非法字符与首尾空白） */
@@ -79,16 +89,21 @@ function isDiagramDocPath(filePath) {
   return String(filePath || '').endsWith(DOC_SUFFIX)
 }
 
-/** 解析图文档 body → { title, diagram }；非法返回 null（围栏容错） */
+/** 解析图文档 body → { title, generatedAt, diagram }；非法返回 null（围栏容错） */
 function parseDiagramDoc(body) {
   const s = String(body || '')
   const fmTitle = (s.match(/^title: (.+)$/m) || [])[1]
+  const fmGeneratedAt = (s.match(/^generated-at:\s*['"]?([^'"\r\n]+)['"]?$/m) || [])[1]
   const fence = s.match(/```diagramjson\r?\n([\s\S]*?)```/)
   if (!fence) return null
   try {
     const diagram = JSON.parse(fence[1].trim())
     if (!Array.isArray(diagram.nodes) || !Array.isArray(diagram.edges)) return null
-    return { title: fmTitle ? fmTitle.trim() : '', diagram }
+    return {
+      title: fmTitle ? fmTitle.trim() : '',
+      generatedAt: fmGeneratedAt ? fmGeneratedAt.trim() : null,
+      diagram,
+    }
   } catch {
     return null
   }
@@ -151,9 +166,18 @@ function importTargetPath(sourceFilePath, blockCount, blockIndex) {
   return join(dir, `${sanitizeFileName(base)}-${suffix}${DOC_SUFFIX}`)
 }
 
-/** LLM 生成系统提示词：结构化图 JSON 契约（操作粒度与画布同源；v2 装饰字段可选） */
+/** LLM 生成系统提示词：结构化图 JSON 契约（操作粒度与画布同源；v2 装饰字段可选；
+ *  quadrant v4 为坐标点语义——契约与纪律分支特判） */
 function buildGenerateSystemPrompt(kindKey) {
   const kind = KINDS[kindKey]
+  if (kindKey === 'quadrant') {
+    return [
+      '你是图表结构生成器。只输出一个 JSON 对象，不要任何解释或围栏。',
+      '本图为四象限图，JSON 契约：{"kind":"quadrant","axes":{"x":["低","高"],"y":["低","高"]},"quadrants":["右上标签","左上标签","左下标签","右下标签"],"nodes":[{"id":"英文小写id","label":"对象名","x":0.25,"y":0.75}],"edges":[]}。',
+      '纪律：x/y 是 0~1 的归一化坐标（0=轴起点/低，1=轴终点/高）；至少 3 个数据点；坐标按内容对每个对象的真实判断给定，分布要有区分度；label 简洁中文；edges 必须为空数组。',
+      `本图要求：${kind ? kind.instruction : ''}`,
+    ].join('\n')
+  }
   return [
     '你是图表结构生成器。只输出一个 JSON 对象，不要任何解释或围栏。',
     'JSON 契约：{"nodes":[{"id":"英文小写id","label":"中文文字","shape":"rect|round|diamond|circle 可选","color":"blue|green|orange|red|purple|cyan|gold|gray 可选"}],"edges":[{"from":"id","to":"id","label":"可选边文字","dashed":true 可选}]}。',
@@ -201,8 +225,16 @@ async function listDiagramDocs() {
   const out = []
   for (const repo of repos) {
     for (const d of (await context.getDocuments(repo.id)) || []) {
-      // id 随行（B3）：出题入库的 documentId=承载文档（.diagram）行 id
-      if (isDiagramDocPath(d.filePath)) out.push({ id: d.id, title: d.title || d.filePath, repo: repo.name || repo.id, filePath: d.filePath })
+      // id 随行（B3）：出题入库的 documentId=承载文档（.diagram）行 id；updatedAt 随行供画廊按最近更新排序
+      if (isDiagramDocPath(d.filePath)) {
+        out.push({
+          id: d.id,
+          title: d.title || d.filePath,
+          repo: repo.name || repo.id,
+          filePath: d.filePath,
+          updatedAt: d.updatedAt || d.updated_at || null,
+        })
+      }
     }
   }
   return out
@@ -399,7 +431,7 @@ async function runGenerate(args) {
   if (!kind) {
     return {
       error: 'UNKNOWN_KIND',
-      output: `不支持的图类型「${kindKey}」。可用：${Object.keys(KINDS).join('/')}（流程图/架构图/思维导图/协作图）。`,
+      output: `不支持的图类型「${kindKey}」。可用：${Object.keys(KINDS).join('/')}（流程图/架构图/思维导图/协作图/四象限图）。`,
     }
   }
   const core = getDiagramCore()
@@ -730,37 +762,73 @@ async function checkRecall(filePath, answers, overrides) {
 
 // ---------- 页面方法（plugin:invoke） ----------
 
-/** 列表 + 新建表单 + detail 下钻声明（行点击 → openDiagram → 内核画布） */
+/** 画图工坊首页载荷（v0.8.0 ProcessOn 式缩略图画廊 + 标准三段式布局）：
+ *  并发读取每张 .diagram 结构交付平台 DiagramThumbnail 实时矢量渲染，零点击即见全图缩略；
+ *  新建图收进页头主按钮弹窗（createDiagram），卡片点击走既有 openDiagram 下钻 L2 画布。 */
 async function pageDiagrams() {
-  let rows = []
+  const core = getDiagramCore()
+  let docs = []
+  let userRepos = []
   try {
-    rows = (await listDiagramDocs()).map((d) => ({ 标题: d.title, 仓库: d.repo, filePath: d.filePath }))
+    const rawRepos = (await context.listRepositories()) || []
+    userRepos = rawRepos
+      .filter((r) => r && r.name !== 'knownest-sys-hub')
+      .map((r) => ({ id: String(r.id), name: String(r.name || r.id) }))
+    docs = await listDiagramDocs()
   } catch {
-    /* 查询失败按空表呈现（页面空态可用，不抛错） */
+    /* 查询失败按空画廊呈现（空态可用，不抛错） */
   }
-  rows.sort((a, b) => String(b.标题).localeCompare(String(a.标题), 'zh'))
+  const items = await Promise.all(
+    docs.map(async (d) => {
+      let parsed = null
+      let bodyRead = ''
+      try {
+        bodyRead = (await context.readFile(d.filePath)) || ''
+        if (bodyRead.trim()) parsed = parseDiagramDoc(bodyRead)
+      } catch {
+        parsed = null
+      }
+      const normalized = parsed && core && typeof core.normalizeDiagramData === 'function'
+        ? core.normalizeDiagramData(parsed.diagram)
+        : parsed ? parsed.diagram : null
+      const nodes = Array.isArray(normalized?.nodes) ? normalized.nodes : []
+      const edges = Array.isArray(normalized?.edges) ? normalized.edges : []
+      const invalid = Boolean(bodyRead.trim() && !parsed)
+      return {
+        id: d.id || null,
+        title: (parsed && parsed.title) || d.title || d.filePath,
+        filePath: d.filePath,
+        repo: d.repo,
+        kind: (normalized && normalized.kind) || 'flowchart',
+        nodeCount: nodes.length,
+        edgeCount: edges.length,
+        updatedAt: d.updatedAt || (parsed && parsed.generatedAt) || null,
+        diagram: normalized,
+        invalid,
+      }
+    }),
+  )
+  // 最近更新优先（ProcessOn 惯例），无时间戳时按中文标题降序保稳定序
+  items.sort((a, b) => {
+    const ta = a.updatedAt ? Date.parse(a.updatedAt) : NaN
+    const tb = b.updatedAt ? Date.parse(b.updatedAt) : NaN
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
+    if (Number.isFinite(tb) && !Number.isFinite(ta)) return 1
+    if (Number.isFinite(ta) && !Number.isFinite(tb)) return -1
+    return String(a.title).localeCompare(String(b.title), 'zh')
+  })
   return {
     cards: [
       {
-        type: 'form',
-        title: '新建图',
-        submitMethod: 'createDiagram',
-        fields: [
-          { key: 'title', label: '图名称', placeholder: '如：登录流程' },
-          { key: 'kind', label: '图类型', type: 'select', placeholder: '默认流程图', options: Object.entries(KINDS).map(([value, k]) => ({ value, label: k.label })) },
-        ],
-      },
-      {
-        type: 'table',
-        title: rows.length > 0 ? '我的图（点行进入画布编辑）' : '暂无图。在上方新建，或对白泽说「画一张部署图」。',
+        type: 'diagram-gallery',
         detail: { method: 'openDiagram', paramKey: 'filePath' },
-        // 行动作「默画复习」（B4 T4.2 入口）：startRecall 回执 ui=navigate 深链自动开默画
-        rowAction: { label: '默画复习', method: 'startRecall', paramKey: 'filePath' },
-        columns: [
-          { key: '标题', title: '标题' },
-          { key: '仓库', title: '仓库' },
-        ],
-        rows,
+        createMethod: 'createDiagram',
+        recallMethod: 'startRecall',
+        mermaidMethod: 'diagramMermaid',
+        questionsMethod: 'makeQuestionsFromDiagram',
+        kinds: Object.entries(KINDS).map(([value, k]) => ({ value, label: KIND_LABEL_KEYS[value] || k.label })),
+        repos: userRepos,
+        items,
       },
     ],
   }
@@ -811,11 +879,19 @@ async function diagramLayout(diagram) {
   return { diagram: { ...laid, kind: diagram?.kind || laid.kind } }
 }
 
-/** 画布 mermaid 复制（v0.3.0）：stdlib diagramToMermaid 随 v2 形状/虚线导出 */
-async function diagramMermaid(diagram) {
+/** 画布 mermaid 复制（v0.8.2）：stdlib diagramToMermaid 随 v2 形状/虚线导出；
+ *  diagram 缺面（画廊缩略图载荷刷新竞态窗口）时按 filePath 兜底重读磁盘真源——
+ *  菜单/按钮只做入口，本方法是唯一权威（禁把 stale 快照当判据） */
+async function diagramMermaid(diagram, filePath) {
   const core = getDiagramCore()
   if (!core) return { error: 'DIAGRAM_CORE_STDLIB_MISSING' }
-  return { mermaid: core.diagramToMermaid(diagram || {}) }
+  let source = diagram
+  if ((!source || !Array.isArray(source.nodes) || source.nodes.length === 0) && filePath) {
+    const loaded = await readDiagramDoc(String(filePath))
+    if (loaded) source = loaded.diagram
+  }
+  if (!source || !Array.isArray(source.nodes)) return { error: 'DIAGRAM_INVALID' }
+  return { mermaid: core.diagramToMermaid(source) }
 }
 
 /** 画布保存回写（DiagramCanvas 保存按钮 → ctx.invoke(saveMethod, [filePath, diagram])） */
@@ -832,18 +908,31 @@ async function saveDiagram(filePath, diagram) {
   return { message: '已保存' }
 }
 
-/** 新建图（页头表单卡提交）：默认落第一个仓库的 画图/ 目录；图类型随建落盘（v2 kind） */
+/** 新建图（画廊弹窗提交）：可选 repoId 指定目标仓库，缺省落第一个非系统仓库的 画图/ 目录；
+ *  返回 filePath + title 供画廊创建后直达画布编辑（v0.8.0） */
 async function createDiagram(values) {
   const title = sanitizeFileName(String((values && values.title) || '').replace(/\.diagram$/i, ''))
   if (!values || !values.title || !title) return { error: 'MISSING_TITLE' }
   const kindKey = values.kind && KINDS[values.kind] ? String(values.kind) : undefined
-  const repo = ((await context.listRepositories()) || [])[0]
+  const repos = (await context.listRepositories()) || []
+  const userRepos = repos.filter((r) => r && r.name !== 'knownest-sys-hub')
+  const requestedId = values.repoId ? String(values.repoId) : ''
+  const repo = (requestedId && userRepos.find((r) => String(r.id) === requestedId)) || userRepos[0] || repos[0]
   if (!repo) return { error: 'NO_REPO', message: '没有可用仓库：请先在「仓库管理」添加仓库。' }
   // 路径统一原生 join（与 create op 同款）：字符串拼 `/` 曾产混分隔符路径，文档索引按字符串记重致列表重复
   const filePath = join(String(repo.localPath).replace(/[\\/]+$/, ''), DIAGRAM_DIR, `${title}${DOC_SUFFIX}`)
+  const existing = await context.readFile(filePath)
+  if (existing && String(existing).trim()) {
+    return { error: 'ALREADY_EXISTS', message: `同名图「${title}」已存在，请换个名称或直接点击已有卡片编辑。` }
+  }
   const r = await writeDiagramDoc(filePath, title, { ...(kindKey ? { kind: kindKey } : {}), nodes: [], edges: [] })
   if (r.error === 'DIAGRAM_CORE_STDLIB_MISSING') return { error: r.error, message: '平台画图校验内核缺失，请升级应用。' }
-  return { message: `已创建「${title}」${kindKey ? `（${KINDS[kindKey].label}）` : ''}，点列表行进入画布。`, refresh: true }
+  return {
+    message: `已创建「${title}」${kindKey ? `（${KINDS[kindKey].label}）` : ''}，正在打开画布。`,
+    filePath,
+    title,
+    refresh: true,
+  }
 }
 
 // ---------- 插件接口 ----------
@@ -851,7 +940,7 @@ async function createDiagram(values) {
 module.exports = {
   id: PLUGIN_ID,
   name: '画图工坊',
-  version: '0.7.1',
+  version: '0.8.3',
   description: '结构化画图：四类图型差异化渲染（形状/颜色/自动布局），插件页画布手绘（撤销重做/样式面板/PNG 导出）+ agent 对话直操作画图 API，图真源存知识库文档（diagram-json 方言），节点可挂链知识文档、图可确定性出题入库（零 LLM）、可默画复习（主动回忆，SM-2 随文档调度），可导出 mermaid',
 
   // 供单测的纯函数面
@@ -898,6 +987,9 @@ module.exports = {
       context.registerAgentTool(
       {
         name: 'operate_diagram',
+        // P3-1 注册即声明（exposure/rationale 与 tool-exposure.js 基线快照同值——改基线=评审可见）
+        exposure: 'full',
+        rationale: '图写副作用：建图/改图/转 mermaid 等操作写知识库图文档（过平台共享内核校验闸）；op=list/get/export/validate 为纯读',
         description:
           '画图工坊画图 API：对结构化图做细粒度操作（建图/查结构/加节点/改节点/删节点/连线/删边/导出 mermaid/把文档里的 mermaid 块转成画布图/从图确定性出题/发起默画复习/校验），节点支持形状颜色装饰（shape/color）与挂链知识文档（docRef），边支持虚线（dashed）。用户在对话里描述要画的图（如「画个部署图：前端→网关→后端→数据库」）时，拆解为多次调用：先 op=create 建图，再逐个 add_node/add_edge；改图诉求（「把节点 X 改成 Y」「删掉那条边」）对应 update_node/remove_node/remove_edge；用户说「把这篇文档里的图转成画布图/在画图工坊打开」时用 op=import_mermaid；用户说「用这张图出题/拿图练习」时用 op=make_questions（本地确定性变换生成排序/填空题并入库进复习闭环，零模型调用；图太小/有环/节点重名时回执会明示不可出原因）；用户说「默画这张图/我想凭记忆补全这张图/复习一下这张图」时用 op=start_recall 发起默画（画布按连接度挖空部分节点，用户凭记忆填写，交卷后判分与 SM-2 复习调度自动回流承载文档；回执只报挖空规模，不泄露答案）。图落盘为知识库文档，用户可在画图工坊页继续手画。',
         parameters: {
@@ -933,13 +1025,16 @@ module.exports = {
     context.registerAgentTool(
       {
         name: 'generate_diagram',
+        // P3-1 注册即声明（exposure/rationale 与 tool-exposure.js 基线快照同值——改基线=评审可见）
+        exposure: 'full',
+        rationale: '图写副作用：LLM 整体生成节点边 + 校验后落盘为画布图文档',
         description:
-          '把知识库文档整体生成一张结构化图（流程图/架构图/思维导图/协作图），LLM 读取文档产出节点与边，校验后落盘为可继续手画的画布图文档。用户说「把这篇画成架构图/思维导图」「根据这篇文档生成流程图」时使用；增量改图用 operate_diagram。',
+          '把知识库文档整体生成一张结构化图（流程图/架构图/思维导图/协作图/四象限图），LLM 读取文档产出节点与边（四象限为坐标点），校验后落盘为可继续手画的画布图文档。用户说「把这篇画成架构图/思维导图」「根据这篇文档生成流程图」「把这些方案做个四象限对比」时使用；增量改图用 operate_diagram。',
         parameters: {
           type: 'object',
           properties: {
             document: { type: 'string', description: '文档标题（或标题关键词）' },
-            kind: { type: 'string', description: '图类型：flowchart/architecture/mindmap/sequence，默认 flowchart' },
+            kind: { type: 'string', description: '图类型：flowchart/architecture/mindmap/sequence/quadrant（四象限对比定位图），默认 flowchart' },
           },
           required: ['document'],
         },
